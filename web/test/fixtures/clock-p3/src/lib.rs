@@ -10,6 +10,9 @@
 //!   and print how long that took on it. A line goes to stderr at the end.
 //! - `spin`: print `spinning`, then compute forever without yielding (for deadline tests).
 //! - `fail`: print a line to stderr and return `Err(())`.
+//! - `lines N`: print `N` numbered lines to stdout, each through a stream of its own (and the
+//!   future `write-via-stream` returns), then `done` to stderr. For the tests that a finished
+//!   stream leaves nothing behind.
 //!
 //! Output goes through p3 `stream<u8>`s on `wasi:cli/stdout@0.3.0` and `stderr@0.3.0`.
 
@@ -41,6 +44,13 @@ impl wasip3::exports::cli::run::Guest for ClockP3 {
             "fail" => {
                 print(Out::Stderr, "failing on purpose\n".into()).await?;
                 Err(())
+            }
+            "lines" => {
+                let n = args.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+                for i in 0..n {
+                    print(Out::Stdout, format!("line {i}\n")).await?;
+                }
+                print(Out::Stderr, "done\n".into()).await
             }
             _ => {
                 let ms = args.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(10_000);
