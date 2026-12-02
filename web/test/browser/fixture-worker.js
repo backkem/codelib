@@ -45,5 +45,8 @@ serveRun(async (init, ctx) => {
     failed = `${error?.name}: ${error?.message}`;
   }
   const t2 = performance.now();
-  return { ...text, failed, traced, coreCalls, exportNames: instance.exportNames(), instantiateMs: t1 - t0, runMs: t2 - t1 };
+  // `measure`: what the Worker still keeps once the run is over, by constructor (the page takes a
+  // heap snapshot of this Worker while it waits for the answer).
+  const heap = init.measure ? await ctx.request({ heap: init.measure }) : null;
+  return { ...text, heap, failed, traced, coreCalls, exportNames: instance.exportNames(), instantiateMs: t1 - t0, runMs: t2 - t1 };
 });
