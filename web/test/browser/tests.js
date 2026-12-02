@@ -12,13 +12,14 @@ function check(cond, message) {
 }
 
 /** Runs the clock-p3 fixture (or another WASI 0.3 command) in a Worker. */
-function runFixture({ module = `${BUILD}/clock-p3/clock-p3.js`, args, seed, timeoutMs, trace, wrapCore } = {}) {
+function runFixture({ module = `${BUILD}/clock-p3/clock-p3.js`, args, seed, timeoutMs, trace, wrapCore, measure } = {}) {
   const streamed = { stdout: '', stderr: '' };
   const run = runInWorker(new URL('./fixture-worker.js', import.meta.url), {
-    init: { module, args, seed, trace, wrapCore },
+    init: { module, args, seed, trace, wrapCore, measure },
     timeoutMs,
     startTimeoutMs: 60_000,
     onMessage: ({ stream, chunk }) => (streamed[stream] += chunk),
+    onRequest: ({ heap }) => window.workerHeap(heap),
   });
   return run.outcome.then((outcome) => ({ outcome, streamed }));
 }
@@ -105,6 +106,29 @@ test('pair-p3: a composition (async and sync guest-to-guest calls) runs patched'
   check(r.traced[trace[1]] >= 1, `no sync guest-to-guest call: ${JSON.stringify(r.traced)}`);
   const real = ok((await runFixture({ module: `${BUILD}/pair-p3/pair-p3.js` })).outcome);
   check(real.stdout === 'work=2,4 ping=6\n', `real world stdout: ${JSON.stringify(real.stdout)}`);
+});
+
+test('p3: finished streams and futures leave nothing behind', async () => {
+  // Each line goes through a stream of its own, which the component creates and the host reads
+  // (a stream lifted to the host), and the future `write-via-stream` returns (one the host
+  // lowers): copies on both sides, a buffer for each. What the Worker keeps once the run is over,
+  // after a collection, must not grow with the number of lines (docs/jco-patches.md, F).
+  const kinds = ['ManagedBuffer', 'InternalStream', 'HostStream', 'StreamReadableEnd', 'StreamWritableEnd', 'InternalFuture', 'FutureReadableEnd', 'FutureWritableEnd', 'Waitable'];
+  const kept = async (n) => {
+    const r = ok((await runFixture({ args: ['clock-p3', 'lines', String(n)], seed: 1, measure: kinds })).outcome);
+    check(r.failed === null, `run failed: ${r.failed}`);
+    check(r.stdout.split('\n').length === n + 1 && r.stdout.endsWith(`line ${n - 1}\n`), `stdout of ${n} lines: ${r.stdout.slice(-40)}`);
+    check(r.stderr === 'done\n', `stderr: ${r.stderr}`);
+    return r.heap;
+  };
+  const few = await kept(100);
+  const many = await kept(2000);
+  for (const k of kinds) {
+    check(many.counts[k] - few.counts[k] <= 10, `${k}: ${few.counts[k]} kept after 100 lines, ${many.counts[k]} after 2000`);
+  }
+  const grownMiB = (many.usedBytes - few.usedBytes) / 2 ** 20;
+  check(grownMiB < 2, `the heap grew ${grownMiB.toFixed(1)} MiB from 100 lines to 2000`);
+  return { few: few.counts, many: many.counts, heapMiB: [few.usedBytes, many.usedBytes].map((b) => +(b / 2 ** 20).toFixed(1)) };
 });
 
 test('load: an instantiateCore hook sees every core instantiation and the run still works', async () => {

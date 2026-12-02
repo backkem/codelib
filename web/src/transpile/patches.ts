@@ -23,6 +23,11 @@ export interface Patch {
   /** The patch must apply when the output contains this text. */
   requiredIf: string;
   /**
+   * Text whose presence in the output would make the patch wrong: when the patch applied and the
+   * output contains it, the step fails.
+   */
+  assumesAbsent?: string;
+  /**
    * `call`: `from` is a function call (`setTimeout(`) replaced wherever it is not part of a
    * longer name or a member access, any number of times. `once`: verbatim, exactly once.
    */
@@ -30,6 +35,26 @@ export interface Patch {
 }
 
 const L = `globalThis.${LOOP_GLOBAL}`;
+
+/**
+ * The statements `forget-streams` and `forget-futures` add where a stream or future is created
+ * and put in its global map: `x.__codelibForget()` takes it out of the map, and each of its ends
+ * out of the handles and table it is in (where it was created, or where a transfer put it:
+ * `__codelibAt`) when the slot still holds that end. It runs once.
+ */
+function forget(x: string, map: string, rep: string, createdTable: string): string {
+  return (
+    `\t${x}.__codelibForget = () => {\n` +
+    `\t\t${x}.__codelibForget = null;\n` +
+    `\t\t_context.${map}.remove(${x}.${rep}());\n` +
+    `\t\tfor (let end of [${x}.readEnd(), ${x}.writeEnd()]) {\n` +
+    `\t\t\tlet [handles, table] = end.__codelibAt ?? [cstate.handles, ${createdTable}];\n` +
+    '\t\t\tend.waitableIdx() && handles.get(end.waitableIdx()) === end && handles.remove(end.waitableIdx());\n' +
+    '\t\t\tend.handle() && table.get(end.handle()) === end && table.remove(end.handle());\n' +
+    '\t\t}\n' +
+    '\t};\n'
+  );
+}
 
 export const PATCHES: readonly Patch[] = [
   // The loop is the embedder's (jco gap: no way to drive the event loop).
@@ -72,6 +97,133 @@ export const PATCHES: readonly Patch[] = [
     from: 'sort: Math.random()',
     to: 'sort: 0',
     requiredIf: 'shuffleWaitables() {',
+  },
+
+  // Every buffer a stream or future copy creates is kept in a registry by id, and nothing ever
+  // takes it out: the instance keeps them all. Nothing reads the registry back either (copies
+  // hold their buffers by reference), so buffers are not put in it; the step fails if the output
+  // starts looking buffers up by id.
+  {
+    name: 'no-buffer-registry',
+    kind: 'once',
+    from: '\t\t\tinstanceBuffers.set(nextBufID, buffer);\n',
+    to: '\t\t\t/* codelib-web: not registered, see docs/jco-patches.md */\n',
+    requiredIf: 'class BufferManager {',
+    assumesAbsent: '.getBuffer(',
+  },
+
+  // Every stream and future is kept in a global map (by the rep a host-side handle carries), and
+  // nothing ever takes it out; an end the host holds (one lifted to it, or the host's end of one
+  // lowered from it) also stays in its component's tables after the host drops it. Once both ends
+  // of a stream or future are dropped, the second drop takes it out of the map and takes any end
+  // still there out of its tables (only that end: the slot is checked first). A stream lifted to
+  // the host leaves the map when the host drops it.
+  {
+    name: 'forget-streams',
+    kind: 'once',
+    from: '\tstream.setGlobalStreamMapRep(_context.streams.insert(stream));\n',
+    to: '\tstream.setGlobalStreamMapRep(_context.streams.insert(stream));\n' + forget('stream', 'streams', 'globalStreamMapRep', 'localStreamTable'),
+    requiredIf: 'function __jcoEmbeddedRuntime$createStream(',
+  },
+  {
+    name: 'forget-streams-transferred',
+    kind: 'once',
+    from: '\tlet waitableIdx = __jcoEmbeddedRuntime$getOrCreateAsyncState(_context.lookup, componentIdx).handles.insert(streamEnd);\n',
+    to:
+      '\tlet __codelibHandles = __jcoEmbeddedRuntime$getOrCreateAsyncState(_context.lookup, componentIdx).handles;\n' +
+      '\tstreamEnd.__codelibAt = [__codelibHandles, table];\n' +
+      '\tlet waitableIdx = __codelibHandles.insert(streamEnd);\n',
+    requiredIf: 'function __jcoEmbeddedRuntime$addStreamEndToTable(',
+  },
+  {
+    name: 'forget-streams-read-end',
+    kind: 'once',
+    from:
+      '\t\t\t\tnotifyPeerDroppedFn: () => this.#writeEnd?.notifyDropped()\n' +
+      '\t\t\t});\n' +
+      '\t\t\tthis.#writeEnd = new _context.StreamWritableEnd({\n',
+    to:
+      '\t\t\t\tnotifyPeerDroppedFn: () => (this.#writeEnd?.notifyDropped(), this.#writeEnd?.isDropped() && this.__codelibForget?.())\n' +
+      '\t\t\t});\n' +
+      '\t\t\tthis.#writeEnd = new _context.StreamWritableEnd({\n',
+    requiredIf: 'class InternalStream {',
+  },
+  {
+    name: 'forget-streams-write-end',
+    kind: 'once',
+    from:
+      '\t\t\t\tnotifyPeerDroppedFn: () => this.#readEnd.notifyDropped()\n' +
+      '\t\t\t});\n' +
+      '\t\t}\n' +
+      '\t\telemMeta() {\n',
+    to:
+      '\t\t\t\tnotifyPeerDroppedFn: () => (this.#readEnd.notifyDropped(), this.#readEnd.isDropped() && this.__codelibForget?.())\n' +
+      '\t\t\t});\n' +
+      '\t\t}\n' +
+      '\t\telemMeta() {\n',
+    requiredIf: 'class InternalStream {',
+  },
+  {
+    name: 'forget-futures',
+    kind: 'once',
+    from: '\tfuture.setGlobalFutureMapRep(_context.futures.insert(future));\n',
+    to: '\tfuture.setGlobalFutureMapRep(_context.futures.insert(future));\n' + forget('future', 'futures', 'globalFutureMapRep', 'futureTable'),
+    requiredIf: 'function __jcoEmbeddedRuntime$createFuture(',
+  },
+  {
+    name: 'forget-futures-transferred',
+    kind: 'once',
+    from: '\tlet waitableIdx = __jcoEmbeddedRuntime$getOrCreateAsyncState(_context.lookup, componentIdx).handles.insert(futureEnd);\n',
+    to:
+      '\tlet __codelibHandles = __jcoEmbeddedRuntime$getOrCreateAsyncState(_context.lookup, componentIdx).handles;\n' +
+      '\tfutureEnd.__codelibAt = [__codelibHandles, table];\n' +
+      '\tlet waitableIdx = __codelibHandles.insert(futureEnd);\n',
+    requiredIf: 'function __jcoEmbeddedRuntime$addFutureEndToTable(',
+  },
+  {
+    name: 'forget-futures-read-end',
+    kind: 'once',
+    from:
+      '\t\t\t\tnotifyPeerDroppedFn: () => this.#writeEnd?.notifyDropped()\n' +
+      '\t\t\t});\n' +
+      '\t\t\tthis.#writeEnd = new _context.FutureWritableEnd({\n',
+    to:
+      '\t\t\t\tnotifyPeerDroppedFn: () => (this.#writeEnd?.notifyDropped(), this.#writeEnd?.isDropped() && this.__codelibForget?.())\n' +
+      '\t\t\t});\n' +
+      '\t\t\tthis.#writeEnd = new _context.FutureWritableEnd({\n',
+    requiredIf: 'class InternalFuture {',
+  },
+  {
+    name: 'forget-futures-write-end',
+    kind: 'once',
+    from:
+      '\t\t\t\tnotifyPeerDroppedFn: () => this.#readEnd.notifyDropped()\n' +
+      '\t\t\t});\n' +
+      '\t\t}\n' +
+      '\t\tonInstanceStop() {\n',
+    to:
+      '\t\t\t\tnotifyPeerDroppedFn: () => (this.#readEnd.notifyDropped(), this.#readEnd.isDropped() && this.__codelibForget?.())\n' +
+      '\t\t\t});\n' +
+      '\t\t}\n' +
+      '\t\tonInstanceStop() {\n',
+    requiredIf: 'class InternalFuture {',
+  },
+  {
+    name: 'forget-lifted-streams',
+    kind: 'once',
+    from: '\tlet rep = _context.streams.insert(stream);\n\tstream.setRep(rep);\n',
+    to:
+      '\tlet rep = _context.streams.insert(stream);\n' +
+      '\tstream.setRep(rep);\n' +
+      '\tstream.__codelibForget = () => (stream.__codelibForget = null, _context.streams.remove(rep));\n',
+    requiredIf: 'function __jcoEmbeddedRuntime$streamNewFromLift(',
+  },
+  {
+    name: 'forget-lifted-streams-on-drop',
+    kind: 'once',
+    from: '\t\t\t\tdropFn: () => streamEnd.drop({ allowPendingEvent: !0 })\n\t\t\t});\n\t\t}\n\t}\n\treturn HostStream;\n',
+    to: '\t\t\t\tdropFn: () => (streamEnd.drop({ allowPendingEvent: !0 }), this.__codelibForget?.())\n\t\t\t});\n\t\t}\n\t}\n\treturn HostStream;\n',
+    requiredIf: 'class HostStream {',
   },
 
   // The current-task register is left on the wrong task (guest-to-guest calls; compositions only).
@@ -219,6 +371,9 @@ export function applyPatches(js: string, patches: readonly Patch[] = PATCHES): {
     }
     if (count === 0 && p.requiredIf !== '' && js.includes(p.requiredIf)) {
       throw new PatchError(`jco patch \`${p.name}\` no longer applies (did jco change? see docs/jco-patches.md)`);
+    }
+    if (count > 0 && p.assumesAbsent !== undefined && js.includes(p.assumesAbsent)) {
+      throw new PatchError(`jco patch \`${p.name}\` assumes no \`${p.assumesAbsent}\` in the output, and there is one (did jco change? see docs/jco-patches.md)`);
     }
     if (count > 0) applied.push({ name: p.name, count });
   }

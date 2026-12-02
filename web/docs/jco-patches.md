@@ -15,6 +15,9 @@ tell when it can go, and which test in this package covers it.
 - After patching, no bare `setTimeout(`, `clearTimeout(`, `setInterval(`, `clearInterval(`,
   `Math.random(`, `Date.now(` or `performance.now(` may be left in the module. A jco change that
   adds a new timer or a new source of randomness stops the step instead of running on real time.
+- A patch that is right only while the output lacks some text names it (`assumesAbsent`); when
+  the patch applied and the text is there, the step fails with `PatchError` naming the patch.
+  `no-buffer-registry` uses it: it is sound while nothing looks a buffer up by id.
 - Patched output starts with a `/* patched by codelib-web ... */` line; patching it again fails.
 
 ## Moving the pin
@@ -52,8 +55,13 @@ marked experimental and the kit does not use it yet.
 | `sync-call-stacks-callee-register` | ported | E | required (see E); gate lives with a downstream embedder |
 | `sync-call-exit-restores-callee-register` | ported | E | required (see E); gate lives with a downstream embedder |
 | `sync-call-exit-restores-callee-register-2` | ported | E | required (see E); gate lives with a downstream embedder |
+| `no-buffer-registry` | **new** | F: a long run keeps every stream and future | browser (`p3: finished streams and futures leave nothing behind`) |
+| `forget-streams`, `forget-streams-read-end`, `forget-streams-write-end` | **new** | F | browser (same test) |
+| `forget-futures`, `forget-futures-read-end`, `forget-futures-write-end` | **new** | F | browser (same test) |
+| `forget-lifted-streams`, `forget-lifted-streams-on-drop` | **new** | F | browser (same test) |
+| `forget-streams-transferred`, `forget-futures-transferred` | **new** | F | none here (no fixture moves an end between components); applies to a downstream composition |
 
-The unit tests check that each patch applies to the transpiled composition
+For E, the unit tests check that each patch applies to the transpiled composition
 `test/fixtures/pair-p3.wasm`, and the browser test `pair-p3` runs that composition through the
 patched code path (a deferred async start and a sync guest-to-guest call, confirmed from jco's own
 debug log) and checks its output. That shows the patches apply and do no harm; it does not show
@@ -186,6 +194,77 @@ register when a suspended slice resumes, or keep it per task stack. Drop these p
 does that; to check, run a composition whose callback-based component is suspended inside an
 import while siblings make async and sync calls into it (the defect showed as a component that
 stopped answering after its first request under load).
+
+### F. A long run keeps every stream and future it ever used
+
+Found downstream: a page that runs composed components for hours grew its Worker heap by about
+27 MiB a minute after each collection, and its renderer by more than a gigabyte an hour. Heap snapshots put all of it on three
+structures of jco's runtime that are added to and never taken from:
+
+1. **The buffer registry.** `BufferManager#createBuffer` stores every `ManagedBuffer` it makes (one
+   per side of every stream or future copy, guest or host) in `#buffers` under a fresh id, and
+   nothing calls `deleteBuffer`. Each entry keeps the buffer, its id (a `bigint`), its debug
+   `target` string and, for a host buffer, the values it carried.
+2. **The global stream and future maps.** `createStream` / `createFuture` put every stream and
+   future in a `RepTable` (`STREAMS`, `FUTURES`; the rep is what a host-side `Stream` or future
+   object carries), and `streamNewFromLift` puts a `HostStream` there for every stream a component
+   hands the host. Nothing removes them, so both ends, their waitables and everything their
+   closures reach stay.
+3. **The component's tables, for ends the host holds.** A guest's drop takes its end out of its
+   handles and table (`removeStreamEndFromTable`). An end the host holds (a readable end lifted to
+   the host, the host's writable end of a stream or future it lowered) is dropped by the host with
+   `drop()` directly and stays in the component's handles and table.
+
+**`no-buffer-registry`**: buffers are not put in the registry. jco 1.42.0 never reads it back:
+`getBuffer` has no caller, the ids appear only in debug strings, and every copy holds its buffers
+by reference (`#pendingBufferMeta`, the closures of the copy). So leaving a buffer out cannot
+change a copy in flight, a cancellation, a peer dropped mid-read or a zero-length read: none of
+them looks a buffer up by id. Deleting on completion was not chosen: it would take a patch at each
+of the five places a buffer is created and at every way a copy ends (completed, cancelled,
+dropped, the instance stopped), and any path missed would keep leaking, for a registry no code
+reads. The patch names `.getBuffer(` as text it assumes absent, so a jco that starts reading the
+registry stops the transpile step, and the choice is made again.
+
+**`forget-*`**: the maps are read (lowering a host-held `Stream` or future back into a component
+looks it up by rep; `stopInstance` walks them), so the entries are removed when they can no longer
+be used, not left out:
+
+- `forget-streams`, `forget-futures`: where a stream or future is created, a once-only
+  `__codelibForget` is attached that removes it from its map and removes each of its ends from the
+  handles and table it is in, only where that slot still holds that very end (an index reused by
+  another end is never touched).
+- `-read-end`, `-write-end`: each end's drop already calls the other end's `notifyDropped`; it now
+  also calls `__codelibForget` when the other end is dropped too. So the second of the two drops,
+  by guest, host or `stopInstance`, takes the stream or future out.
+- `-transferred`: an end moved to another component (`addStreamEndToTable`,
+  `addFutureEndToTable`) records where it now is, so the forget finds it there.
+- `forget-lifted-streams`, `-on-drop`: the `HostStream` entry of a stream lifted to the host is
+  removed when the host drops that stream (once).
+
+Why this cannot break a stream or future in flight: nothing is removed while either end is open,
+and the copy machinery never goes through the maps or, once an end is the host's, through the
+tables: a copy holds its ends, buffers and callbacks by reference, and a drop settles its own
+end's pending copy from those references (a guest drop of a stream end with a copy in progress
+traps before any of this; a future end's drop refuses a pending read and settles a pending write
+with `DROPPED`; a host drop settles its pending copy with `DROPPED`). Cancellation does not drop. A peer dropped
+mid-read makes the reader see `DROPPED`; its own end stays registered until it drops too. What
+changes is only a use after both drops: lowering a host-held `Stream` or future whose ends are
+both dropped. jco 1.42.0 then passed the component a dropped end's index, which its handles may
+already have reused; with the patches the rep may be reused instead. Either way it is a host error
+that jco does not catch.
+
+The browser test `p3: finished streams and futures leave nothing behind` runs `clock-p3 lines N`
+(each line its own stream lifted to the host, plus the future `write-via-stream` returns) for 100
+and for 2000 lines and counts, from a heap snapshot of the Worker after the run, the live
+`ManagedBuffer`, `InternalStream`, `HostStream`, `InternalFuture`, stream and future end and
+`Waitable` objects. Without the patches each count grows with the lines (8004 buffers after 2000
+lines; 2001 of each stream and future object); with them every count is 0 after either run, and
+the Worker's heap after a collection is 1.6 and 1.7 MiB. Leaving out `no-buffer-registry`, the
+`forget-*` group or just the two `forget-lifted-streams` patches each fails it.
+
+Upstream: not filed yet. Drop `no-buffer-registry` when jco deletes buffers or stops registering
+them, and the `forget-*` patches when jco removes finished streams and futures from its maps and
+host-held ends from the tables; to check, run the test above without them.
 
 ## Other jco behaviour an embedder should know (no patch)
 

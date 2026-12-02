@@ -34,7 +34,7 @@ const names = (applied) => applied.map((a) => a.name);
 
 test('every patch applies to a WASI 0.3 component, and no real timer is left', async () => {
   const manifest = await transpile(fixture('clock-p3.wasm'), { outDir: join(tmp, 'clock'), name: 'clock' });
-  assert.deepEqual(names(manifest.patches), ['timers', 'clear-timeouts', 'intervals', 'clear-intervals', 'no-idle-deadlock-trap', 'deterministic-mode', 'no-coin-flips', 'no-waitable-shuffle']);
+  assert.deepEqual(names(manifest.patches), ['timers', 'clear-timeouts', 'intervals', 'clear-intervals', 'no-idle-deadlock-trap', 'deterministic-mode', 'no-coin-flips', 'no-waitable-shuffle', 'no-buffer-registry', 'forget-streams', 'forget-streams-read-end', 'forget-streams-write-end', 'forget-futures', 'forget-futures-read-end', 'forget-futures-write-end', 'forget-lifted-streams', 'forget-lifted-streams-on-drop']);
   assert.equal(manifest.jco, JCO_VERSION);
   const js = readFileSync(join(tmp, 'clock/clock.js'), 'utf8');
   assert.match(js, /^\/\* patched by codelib-web/);
@@ -56,11 +56,26 @@ test('unpatched output whose patch anchor moved is rejected', async () => {
     ['deterministic-mode', '_jcoInitializeAsyncDeterminism("random")', '_jcoInitializeAsyncDeterminism( "random")'],
     ['no-idle-deadlock-trap', 'function __jcoEmbeddedRuntime$checkForDeadlock(context) {\n', 'function __jcoEmbeddedRuntime$checkForDeadlock(context){\n'],
     ['no-coin-flips', '$coinFlip = () => Math.random() > .5;', '$coinFlip = () => (Math.random() > .5);'],
+    ['no-buffer-registry', '\t\t\tinstanceBuffers.set(nextBufID, buffer);\n', '\t\t\tinstanceBuffers.set(nextBufID, buffer );\n'],
+    ['forget-streams', '\tstream.setGlobalStreamMapRep(_context.streams.insert(stream));\n', '\tstream.setGlobalStreamMapRep(_context.streams.insert(stream) );\n'],
+    ['forget-futures-write-end', '\t\t\t\tnotifyPeerDroppedFn: () => this.#readEnd.notifyDropped()\n\t\t\t});\n\t\t}\n\t\tonInstanceStop() {\n', '\t\t\t\tnotifyPeerDroppedFn: () => this.#readEnd.notifyDropped(),\n\t\t\t});\n\t\t}\n\t\tonInstanceStop() {\n'],
   ];
   for (const [patch, from, to] of cases) {
     assert.ok(raw.includes(from), `fixture output lacks the anchor of ${patch}`);
     assert.throws(() => applyPatches(raw.replace(from, to)), (e) => e instanceof PatchError && e.message.includes(patch), patch);
   }
+});
+
+test('the buffer registry is left out only while nothing looks a buffer up', async () => {
+  const raw = await rawOutput(fixture('clock-p3.wasm'), 'clock');
+  const { js } = applyPatches(raw);
+  assert.ok(!js.includes('instanceBuffers.set('), 'a buffer is still registered');
+  // jco 1.42.0 defines `getBuffer` and never calls it; output that calls it is refused.
+  assert.ok(raw.includes('getBuffer(componentIdx, bufferID) {'));
+  assert.throws(
+    () => applyPatches(`${raw}\n_context.buffers.getBuffer(0, 1n);`),
+    (e) => e instanceof PatchError && e.message.includes('no-buffer-registry') && e.message.includes('.getBuffer('),
+  );
 });
 
 test('a timer or Math.random left over is rejected', async () => {
