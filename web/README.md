@@ -166,6 +166,11 @@ npm run build && npm run build:demo && npm run serve:demo   # http://127.0.0.1:8
 
 ## Upgrade notes
 
+- **0.1.3**
+  - Re-transpile your components: the patched output now frees what jco 1.42.0 kept for the life
+    of an instance (every copy's buffer, every stream and future, and the ends the host held), so
+    a long run no longer grows with the streams it has used ([docs/jco-patches.md](docs/jco-patches.md),
+    section F). No API changes.
 - **0.1.2**
   - `settle()` no longer waits for `patient` work and no longer runs the idle handlers; only
     `until()` does. This undoes a change 0.1.1 made by accident: there, a pending `World.stdin`
@@ -192,9 +197,9 @@ cd web && npm ci && npm pack     # builds dist/, writes codelib-web-<version>.tg
 
 - From a release: pushing a tag `web-v<version>` runs `.github/workflows/web-release.yml`, which
   tests the package and attaches the tarball to that GitHub release. A consumer then runs
-  `npm install https://github.com/backkem/codelib/releases/download/web-v0.1.2/codelib-web-0.1.2.tgz`.
+  `npm install https://github.com/backkem/codelib/releases/download/web-v0.1.3/codelib-web-0.1.3.tgz`.
 - Vendored: copy the tarball into the consuming repository and
-  `npm install ./vendor/codelib-web-0.1.2.tgz` (`"codelib-web": "file:vendor/codelib-web-0.1.2.tgz"`).
+  `npm install ./vendor/codelib-web-0.1.3.tgz` (`"codelib-web": "file:vendor/codelib-web-0.1.3.tgz"`).
 
 Either way the consumer's lockfile records the tarball's integrity hash, no build runs on install,
 and `dist/` stays out of git. npm cannot install a package from a subdirectory of a git
