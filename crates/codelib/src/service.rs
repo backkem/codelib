@@ -46,6 +46,12 @@ type Reply = oneshot::Sender<Result<http::Response<Body>, RunError>>;
 ///   the handler, so they count against the per-request time budget: a
 ///   client that uploads or downloads slowly can run a request out of time
 ///   and end the service. Put your HTTP server's own timeouts in front.
+/// - The engine's heap grows with the requests it answers until its
+///   collector's thresholds hold it, at about 110 MB for a small handler with
+///   the bundled engine. Under a memory limit below that, an instance can run
+///   out of memory where a collection would have freed enough, and the
+///   service ends: give a long-lived service a limit above that (the default
+///   is), or replace it after a number of requests.
 /// - The service holds one [`max_concurrent`](crate::SandboxBuilder::max_concurrent)
 ///   slot for as long as it lives.
 /// - Requests the host cannot hand to the script (e.g. an unparsable
