@@ -205,6 +205,17 @@ impl<S: Send + 'static> Script<S> {
     /// [`Self::serve`] with an explicit state.
     #[allow(clippy::result_large_err)]
     pub async fn serve_with(self, state: S) -> Result<Service<S>, Outcome<S>> {
+        let (session, value) = self.start_serving(state).await?;
+        Ok(Service::new(session, value))
+    }
+
+    /// Start a session and run the program until it serves: the session, and
+    /// the value the program returned.
+    #[allow(clippy::result_large_err)]
+    pub(crate) async fn start_serving(
+        self,
+        state: S,
+    ) -> Result<(Session<State<S>>, Value), Outcome<S>> {
         let (mut session, request) = match self.start(state).await {
             Ok(started) => started,
             Err((error, state)) => return Err(failed(error, state)),
@@ -226,7 +237,7 @@ impl<S: Send + 'static> Script<S> {
 
         match called {
             Ok(Ok(json)) => match parse_value(&json) {
-                Ok(value) => Ok(Service::new(session, value)),
+                Ok(value) => Ok((session, value)),
                 Err(error) => Err(outcome(session, Err(error))),
             },
             other => Err(finish(session, other)),

@@ -470,3 +470,71 @@ impl http_body::Body for Streamed {
         self.body.size_hint()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Sandbox;
+
+    /// Resources the host holds for the instance right now.
+    fn held<S: Send>(session: &mut Session<State<S>>) -> usize {
+        session.store_mut().data_mut().table().iter_mut().count()
+    }
+
+    /// One request through the handler, its body read to the end.
+    async fn answer<S: Send + 'static>(
+        session: &mut Session<State<S>>,
+        method: &str,
+        path: &str,
+        body: &'static str,
+    ) {
+        let request = http::Request::builder()
+            .method(method)
+            .uri(format!("http://service.local{path}"))
+            .body(codelib_http::full_body(body))
+            .unwrap();
+        let (request, scheme) = prepare(request);
+        let (reply, response) = oneshot::channel();
+        dispatch(session, request, scheme, reply)
+            .await
+            .expect("the handler ran");
+        let response = response.await.unwrap().expect("a response");
+        assert_eq!(response.status(), 200);
+        response
+            .into_body()
+            .collect()
+            .await
+            .expect("the whole body");
+    }
+
+    /// A warm instance holds no more host resources after thousands of requests than after a
+    /// few: the request, its headers, its body (read or not) and the body's trailers are all
+    /// dropped once the answer is written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_leave_nothing_held_by_the_host() {
+        let sandbox = Sandbox::new().unwrap();
+        let (mut session, _) = sandbox
+            .script(
+                "host.serve(async (request) => {
+                    if (new URL(request.url).pathname === '/read') await request.text();
+                    return new Response('ok');
+                });",
+            )
+            .start_serving(())
+            .await
+            .unwrap_or_else(|outcome| panic!("serve failed: {:?}", outcome.result));
+        async fn round(session: &mut Session<State<()>>) {
+            answer(session, "GET", "/", "").await;
+            answer(session, "POST", "/read", "a body the handler reads").await;
+            answer(session, "POST", "/", "a body the handler leaves").await;
+        }
+        for _ in 0..10 {
+            round(&mut session).await;
+        }
+        let after_a_few = held(&mut session);
+        for _ in 0..1000 {
+            round(&mut session).await;
+        }
+        assert_eq!(held(&mut session), after_a_few);
+    }
+}

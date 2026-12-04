@@ -446,15 +446,19 @@ function methodToString(method) {
 }
 
 // Close an incoming body: the child input-stream must be dropped before the
-// parent body is finished, or WASI traps rather than throwing.
+// parent body is finished, or WASI traps rather than throwing. Finishing hands
+// back the trailers' future, which nothing here reads.
 function closeIncoming(stream, body) {
     dispose(stream);
     if (body) {
-        try { IncomingBody.finish(body); } catch { /* already finished */ }
+        try { dispose(IncomingBody.finish(body)); } catch { /* already finished */ }
     }
 }
 
-// Drop a resource handle now rather than whenever the engine collects it.
+// Drop a resource handle now. The engine would drop a handle the program lets
+// go of only from a FinalizationRegistry callback, and it never runs those
+// (StarlingMonkey before v0.4.0), so in a warm instance every handle that is
+// not dropped here stays in the host's table for the life of the instance.
 function dispose(resource) {
     if (!resource) return;
     try { resource[Symbol.dispose]?.(); } catch { /* already gone */ }
@@ -474,14 +478,24 @@ function discardBody(incoming) {
 }
 
 // Build a JS Request from the WASI incoming-request, streaming the body rather
-// than buffering it.
+// than buffering it. Returns the request and a function that drops what is
+// left of its body (a handler need not read it); the caller calls it once the
+// answer is written.
 function toRequest(incoming) {
     const method = methodToString(incoming.method());
     const pathWithQuery = incoming.pathWithQuery() ?? "/";
     const authority = incoming.authority() ?? "localhost";
 
+    // The fields are a child of the request: dropped here, before it.
+    const fields = incoming.headers();
+    let entries;
+    try {
+        entries = fields.entries();
+    } finally {
+        dispose(fields);
+    }
     const headers = new Headers();
-    for (const [name, value] of incoming.headers().entries()) {
+    for (const [name, value] of entries) {
         try {
             headers.append(name, new TextDecoder().decode(value));
         } catch {
@@ -495,12 +509,15 @@ function toRequest(incoming) {
     // GET/HEAD bodies are not passed on; discard rather than read them.
     if (method === "GET" || method === "HEAD") {
         discardBody(incoming);
-        return new Request(url, { method, headers });
+        return [new Request(url, { method, headers }), () => {}];
     }
 
     const body = incoming.consume();
     const stream = body.stream();
     let closed = false;
+    const close = () => {
+        if (!closed) { closed = true; closeIncoming(stream, body); }
+    };
     const readable = new ReadableStream({
         pull(controller) {
             try {
@@ -509,21 +526,18 @@ function toRequest(incoming) {
                 controller.enqueue(chunk);
             } catch {
                 // blockingRead throws at end-of-stream; that is the normal exit.
-                if (!closed) { closed = true; closeIncoming(stream, body); }
+                close();
                 controller.close();
             }
         },
-        cancel() {
-            // A handler that stopped reading.
-            if (!closed) { closed = true; closeIncoming(stream, body); }
-        },
+        // A handler that stopped reading.
+        cancel: close,
     });
 
     try {
-        return new Request(url, { method, headers, body: readable, duplex: "half" });
+        return [new Request(url, { method, headers, body: readable, duplex: "half" }), close];
     } catch (error) {
-        closed = true;
-        closeIncoming(stream, body);
+        close();
         throw error;
     }
 }
@@ -589,8 +603,10 @@ export const incomingHandler = {
     async handle(incoming, responseOut) {
         let outparamSet = false;
         const mark = () => { outparamSet = true; };
+        let release = () => {};
         try {
-            const request = toRequest(incoming);
+            let request;
+            [request, release] = toRequest(incoming);
             if (!handler) {
                 throw new Error("no request handler registered");
             }
@@ -628,6 +644,11 @@ export const incomingHandler = {
             } catch {
                 // The outparam was already set, or the client is gone.
             }
+        } finally {
+            // What is left of the request body, then the request itself: the
+            // answer is written, and nothing else will drop them.
+            release();
+            dispose(incoming);
         }
     },
 };
