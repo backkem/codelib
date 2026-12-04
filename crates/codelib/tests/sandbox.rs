@@ -698,6 +698,46 @@ async fn large_responses_are_collected() {
     assert_eq!(response.body().len(), 300_000);
 }
 
+/// Byte `i` of the bodies below: not a repeating pattern a short write could hide.
+fn pattern(i: usize) -> u8 {
+    ((i * 31 + i / 251) % 251) as u8
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_bodies_arrive_whole_and_identical() {
+    // One body of 3 MB in a single chunk, and one streamed in chunks of uneven sizes: the
+    // engine writes each as the host's budget allows, which here is far more than 4 KiB.
+    let service = SANDBOX
+        .script(
+            "const pattern = (i) => (i * 31 + Math.floor(i / 251)) % 251;
+             const bytes = (from, to) => Uint8Array.from({ length: to - from }, (_, k) => pattern(from + k));
+             host.serve(async (request) => {
+                 if (new URL(request.url).pathname === '/whole') return new Response(bytes(0, 3_000_000));
+                 const sizes = [1, 4095, 4097, 70_000, 1_000_000, 3];
+                 let at = 0;
+                 return new Response(new ReadableStream({
+                     pull(controller) {
+                         const size = sizes.shift();
+                         if (size === undefined) return controller.close();
+                         controller.enqueue(bytes(at, at + size));
+                         at += size;
+                     },
+                 }));
+             });",
+        )
+        .serve()
+        .await
+        .unwrap_or_else(|outcome| panic!("serve failed: {:?}", outcome.result));
+    for (path, length) in [("/whole", 3_000_000), ("/streamed", 1_078_196)] {
+        let response = service.handle_buffered(get(path), 4 << 20).await.unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        let body = response.body();
+        assert_eq!(body.len(), length, "{path}");
+        let wrong = body.iter().enumerate().position(|(i, &b)| b != pattern(i));
+        assert_eq!(wrong, None, "{path}: the first wrong byte");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn run_and_serve_refuse_the_wrong_kind_of_program() {
     let outcome = SANDBOX.run("host.serve(() => new Response('hi'))").await;

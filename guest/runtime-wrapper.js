@@ -36,11 +36,6 @@ const strLastIndexOf = uncurry(String.prototype.lastIndexOf);
 // Chunk size for reading bodies in. Reads of this size are fine for the host.
 const CHUNK = 8192;
 
-// Writes go through blocking-write-and-flush, which hosts cap at 4096 bytes
-// per call (larger buffers trap the instance), whatever the stream's
-// check-write budget says.
-const WRITE_CHUNK = 4096;
-
 // ---------------------------------------------------------------------------
 // The `host` global
 // ---------------------------------------------------------------------------
@@ -542,6 +537,27 @@ function toRequest(incoming) {
     }
 }
 
+// Write `bytes` to a WASI output stream as fast as the host allows: as much as
+// its check-write budget permits at a time, waiting on the stream while the
+// budget is zero. A host with a budget of a megabyte takes a large body in a
+// few calls; one with a budget of a few bytes still gets all of it. (The
+// blocking-write-and-flush shortcut is capped at 4096 bytes per call, and a
+// buffer past that traps the instance.)
+function writeAll(stream, bytes) {
+    let off = 0;
+    while (off < bytes.length) {
+        const budget = Number(stream.checkWrite());
+        if (budget === 0) {
+            const ready = stream.subscribe();
+            try { ready.block(); } finally { dispose(ready); }
+            continue;
+        }
+        const end = Math.min(bytes.length, off + budget);
+        stream.write(bytes.subarray(off, end));
+        off = end;
+    }
+}
+
 function toFields(headers) {
     const fields = new Fields();
     const encoder = new TextEncoder();
@@ -575,13 +591,10 @@ async function writeResponse(responseOut, response, mark) {
                 const { done, value } = await reader.read();
                 if (done) break;
                 if (!value || value.length === 0) continue;
-                // Bounded slices: blocking-write-and-flush traps on buffers above
-                // WRITE_CHUNK.
-                for (let off = 0; off < value.length; off += WRITE_CHUNK) {
-                    stream.blockingWriteAndFlush(value.subarray(off, off + WRITE_CHUNK));
-                }
+                writeAll(stream, value);
             }
         }
+        stream.blockingFlush();
         complete = true;
     } finally {
         // The child stream goes first: the body cannot be finished or
@@ -638,8 +651,9 @@ export const incomingHandler = {
                 const outBody = outgoing.body();
                 ResponseOutparam.set(responseOut, { tag: "ok", val: outgoing });
                 const stream = outBody.write();
-                stream.blockingWriteAndFlush(new TextEncoder().encode(message));
-                stream[Symbol.dispose]?.();
+                writeAll(stream, new TextEncoder().encode(message));
+                stream.blockingFlush();
+                dispose(stream);
                 OutgoingBody.finish(outBody, undefined);
             } catch {
                 // The outparam was already set, or the client is gone.
